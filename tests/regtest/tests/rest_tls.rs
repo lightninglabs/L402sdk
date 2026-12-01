@@ -45,7 +45,7 @@ async fn cln_rest_requires_trusted_ca() {
 async fn wallet_credentials_do_not_follow_redirects() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     init_tracing();
-    for is_lnd in [true, false] {
+    for kind in ["lnd", "cln", "swissknife"] {
         let destination = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let source = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", source.local_addr().unwrap());
@@ -59,17 +59,22 @@ async fn wallet_credentials_do_not_follow_redirects() {
             assert!(socket.read(&mut buffer).await.unwrap() > 0);
             socket.write_all(reply.as_bytes()).await.unwrap();
         });
-        let backend: Box<dyn LnBackend> = if is_lnd {
-            Box::new(l402_lnd::LndRestBackend::new(&url, "dummy-macaroon").unwrap())
-        } else {
-            Box::new(l402_cln::ClnRestBackend::new(&url, "dummy-rune").unwrap())
+        let backend: Box<dyn LnBackend> = match kind {
+            "lnd" => Box::new(l402_lnd::LndRestBackend::new(&url, "dummy-macaroon").unwrap()),
+            "cln" => Box::new(l402_cln::ClnRestBackend::new(&url, "dummy-rune").unwrap()),
+            "swissknife" => Box::new(l402_swissknife::SwissKnifeBackend::new(
+                &url,
+                "dummy-api-key",
+            )),
+            _ => unreachable!(),
         };
-        assert!(backend.get_info().await.is_err());
+        assert!(backend.get_info().await.is_err(), "{kind}");
         server.await.unwrap();
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(100), destination.accept())
                 .await
-                .is_err()
+                .is_err(),
+            "{kind} followed redirect"
         );
     }
 }

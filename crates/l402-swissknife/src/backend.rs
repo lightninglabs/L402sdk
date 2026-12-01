@@ -86,7 +86,7 @@ impl From<SwissKnifeError> for ClientError {
 /// ```
 #[derive(Clone)]
 pub struct SwissKnifeBackend {
-    client: HttpClient,
+    client: Result<HttpClient, String>,
     base_url: String,
     api_key: String,
     wallet_id: Option<String>,
@@ -111,7 +111,7 @@ impl SwissKnifeBackend {
         };
 
         let response = self
-            .request(reqwest::Method::POST, &self.wallet_path("/payments"))
+            .request(reqwest::Method::POST, &self.wallet_path("/payments"))?
             .json(&body)
             .send()
             .await
@@ -177,8 +177,16 @@ impl SwissKnifeBackend {
     /// * `base_url` - Base URL of the SwissKnife instance (e.g. `https://api.numeraire.tech`)
     /// * `api_key` - API key with `read:transaction` and `write:transaction` permissions
     pub fn new(base_url: &str, api_key: &str) -> Self {
+        let builder = HttpClient::builder();
+        // Wallet bearer credentials must not follow redirects to another host.
+        #[cfg(not(target_arch = "wasm32"))]
+        let builder = builder.redirect(reqwest::redirect::Policy::none());
+        let client = builder
+            .build()
+            .map_err(|e| format!("failed to build HTTP client: {e}"));
+
         Self {
-            client: HttpClient::new(),
+            client,
             base_url: base_url.trim_end_matches('/').to_string(),
             api_key: api_key.to_string(),
             wallet_id: None,
@@ -233,21 +241,44 @@ impl SwissKnifeBackend {
             .map_err(|_| SwissKnifeError::Config("SWISSKNIFE_API_KEY is not set".to_string()))?;
 
         let backend = Self::new(&base_url, &api_key);
+        backend.validate_config()?;
         match std::env::var("SWISSKNIFE_WALLET_ID") {
             Ok(id) => backend.with_wallet(&id),
             Err(_) => Ok(backend),
         }
     }
 
+    /// Validate HTTP client initialization and API key header formatting.
+    fn validate_config(&self) -> Result<(), SwissKnifeError> {
+        if let Err(err) = &self.client {
+            return Err(SwissKnifeError::Config(err.clone()));
+        }
+        Self::api_key_header(&self.api_key)?;
+        Ok(())
+    }
+
+    fn api_key_header(api_key: &str) -> Result<HeaderValue, SwissKnifeError> {
+        let mut value = HeaderValue::from_str(api_key).map_err(|_| {
+            SwissKnifeError::Config("API key contains invalid header characters".to_string())
+        })?;
+        value.set_sensitive(true);
+        Ok(value)
+    }
+
     /// Build an authenticated request to the SwissKnife API.
-    fn request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
+    fn request(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+    ) -> Result<reqwest::RequestBuilder, SwissKnifeError> {
+        let client = self
+            .client
+            .as_ref()
+            .map_err(|e| SwissKnifeError::Config(e.clone()))?;
+        let api_key = Self::api_key_header(&self.api_key)?;
         let url = format!("{}{path}", self.base_url);
 
-        self.client.request(method, &url).header(
-            "Api-Key",
-            HeaderValue::from_str(&self.api_key)
-                .expect("API key contains invalid header characters"),
-        )
+        Ok(client.request(method, &url).header("Api-Key", api_key))
     }
 
     /// Parse an error response from the SwissKnife API.
@@ -278,7 +309,7 @@ impl LnBackend for SwissKnifeBackend {
 
     async fn get_balance(&self) -> Result<u64, ClientError> {
         let response = self
-            .request(reqwest::Method::GET, &self.wallet_path("/balance"))
+            .request(reqwest::Method::GET, &self.wallet_path("/balance"))?
             .send()
             .await
             .map_err(SwissKnifeError::from)?;
@@ -298,7 +329,7 @@ impl LnBackend for SwissKnifeBackend {
 
     async fn get_info(&self) -> Result<NodeInfo, ClientError> {
         let response = self
-            .request(reqwest::Method::GET, &self.wallet_path(""))
+            .request(reqwest::Method::GET, &self.wallet_path(""))?
             .send()
             .await
             .map_err(SwissKnifeError::from)?;
@@ -458,6 +489,13 @@ mod tests {
         let backend = result.unwrap();
         assert_eq!(backend.base_url, "https://custom.host:3000");
 
+        // Scenario 4: Invalid header characters in API key -> error without panic
+        unsafe {
+            std::env::set_var("SWISSKNIFE_API_KEY", "bad\r\nkey");
+        }
+        let result = SwissKnifeBackend::from_env();
+        assert!(matches!(result, Err(SwissKnifeError::Config(_))));
+
         // Cleanup
         unsafe {
             std::env::remove_var("SWISSKNIFE_API_KEY");
@@ -490,6 +528,65 @@ mod tests {
                 backend.pay_invoice("lnbc1000n1test", cap).await,
                 Err(ClientError::FeeLimitUnsupported)
             ));
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_api_key_returns_error_without_panicking() {
+        let backend = SwissKnifeBackend::new("http://127.0.0.1:1", "secret\r\nX-Injected: 1");
+        assert!(matches!(
+            backend.get_info().await,
+            Err(ClientError::Backend { .. })
+        ));
+        assert!(matches!(
+            backend.get_balance().await,
+            Err(ClientError::Backend { .. })
+        ));
+        assert!(matches!(
+            backend.pay_invoice_unbounded("lnbc1000n1test").await,
+            Err(ClientError::Backend { .. })
+        ));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn redirect_does_not_leak_api_key() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        for status in [301_u16, 302, 303, 307, 308] {
+            let destination = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let source = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", source.local_addr().unwrap());
+            let reply = format!(
+                "HTTP/1.1 {status} Redirect\r\nLocation: http://{}/collect\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                destination.local_addr().unwrap(),
+            );
+            let server = tokio::spawn(async move {
+                for _ in 0..3 {
+                    let (mut socket, _) = source.accept().await.unwrap();
+                    let mut buf = [0; 4096];
+                    assert!(socket.read(&mut buf).await.unwrap() > 0);
+                    socket.write_all(reply.as_bytes()).await.unwrap();
+                }
+            });
+
+            let backend = SwissKnifeBackend::new(&url, "sk-super-secret-wallet-key");
+            assert!(backend.get_info().await.is_err());
+            assert!(backend.get_balance().await.is_err());
+            assert!(
+                backend
+                    .pay_invoice_unbounded("lnbc1000n1test")
+                    .await
+                    .is_err()
+            );
+
+            server.await.unwrap();
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(100), destination.accept())
+                    .await
+                    .is_err(),
+                "HTTP {status} redirect must not forward Api-Key to redirect destination"
+            );
         }
     }
 }
