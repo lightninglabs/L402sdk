@@ -9,8 +9,12 @@
 //!   pointers. Callers must free them with the corresponding `_free` function.
 //! - **Error handling**: Functions return null pointers or sentinel values on
 //!   error. Call [`l402_last_error_message`] to retrieve the error string.
-//! - **String ownership**: Strings returned by this API are heap-allocated
-//!   C strings. Callers must free them with [`l402_string_free`].
+//! - **String ownership**: Owned `*mut c_char` strings returned by this API
+//!   (such as [`l402_client_receipts_json`]) are heap-allocated C strings that
+//!   callers must free with [`l402_string_free`]. Borrowed `*const c_char`
+//!   strings (such as [`l402_last_error_message`], [`l402_mock_server_url`],
+//!   and response string accessors) are owned by Rust and must **not** be
+//!   freed with [`l402_string_free`].
 //! - **Thread safety**: A shared tokio runtime handles async operations. All
 //!   functions are safe to call from any thread.
 
@@ -108,11 +112,14 @@ pub extern "C" fn l402_last_error_message() -> *const c_char {
     })
 }
 
-/// Free a string allocated by L402sdk FFI functions.
+/// Free an owned string allocated by L402sdk FFI functions.
 ///
 /// # Safety
 ///
-/// `s` must be a pointer returned by a L402sdk FFI function, or null.
+/// `s` must be an owned `*mut c_char` pointer returned by a L402sdk FFI
+/// function (such as `l402_client_receipts_json`), or null. Never pass
+/// borrowed `*const c_char` pointers such as `l402_last_error_message`,
+/// `l402_mock_server_url`, or response string accessors.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn l402_string_free(s: *mut c_char) {
     if !s.is_null() {
@@ -156,6 +163,9 @@ pub unsafe extern "C" fn l402_mock_server_new(
     let result = rt.block_on(async {
         let mut builder = MockL402Server::builder();
         for ep in eps {
+            if ep.path.is_null() {
+                return Err("endpoint path pointer is null".to_string());
+            }
             let path = unsafe { CStr::from_ptr(ep.path) }
                 .to_str()
                 .map_err(|e| format!("invalid UTF-8 in endpoint path: {e}"))?;
@@ -728,6 +738,21 @@ mod boundary_tests {
                 "null pointer argument"
             );
             assert_eq!(error, l402_last_error_message());
+
+            // A null endpoint path inside a non-empty array must report an error
+            // without dereferencing null, and consecutive errors must replace
+            // the thread-local error cleanly.
+            let bad_endpoints = [L402Endpoint {
+                path: std::ptr::null(),
+                price_sats: 10,
+            }];
+            assert!(l402_mock_server_new(bad_endpoints.as_ptr(), bad_endpoints.len()).is_null());
+            let next_error = l402_last_error_message();
+            assert!(!next_error.is_null());
+            assert_eq!(
+                CStr::from_ptr(next_error).to_str().unwrap(),
+                "endpoint path pointer is null"
+            );
         }
     }
 }

@@ -50,11 +50,14 @@ extern "C" {
 const char *l402_last_error_message(void);
 
 /**
- * Free a string allocated by L402sdk FFI functions.
+ * Free an owned string allocated by L402sdk FFI functions.
  *
  * # Safety
  *
- * `s` must be a pointer returned by a L402sdk FFI function, or null.
+ * `s` must be an owned `*mut c_char` pointer returned by a L402sdk FFI
+ * function (such as `l402_client_receipts_json`), or null. Never pass
+ * borrowed `*const c_char` pointers such as `l402_last_error_message`,
+ * `l402_mock_server_url`, or response string accessors.
  */
 void l402_string_free(char *s);
 
