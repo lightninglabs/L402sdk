@@ -1,6 +1,6 @@
 {
   "name": "@lightninglabs/l402-ai",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "L402 Lightning payment tools for the Vercel AI SDK. Let AI agents pay for APIs with Bitcoin.",
   "type": "module",
   "main": "dist/index.js",
@@ -50,7 +50,7 @@
     "zod": "^3.25.76 || ^4.1.8"
   },
   "dependencies": {
-    "@lightninglabs/l402": "^0.2.0"
+    "@lightninglabs/l402": "^0.2.1"
   },
   "devDependencies": {
     "@types/node": "^26.6.5",

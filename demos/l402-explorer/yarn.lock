@@ -827,7 +827,7 @@ __metadata:
   version: 0.0.0-use.local
   resolution: "@lightninglabs/l402-ai@portal:../../packages/l402-ai-sdk::locator=l402-explorer%40workspace%3A."
   dependencies:
-    "@lightninglabs/l402": "npm:^0.2.0"
+    "@lightninglabs/l402": "npm:^0.2.1"
   peerDependencies:
     ai: ">=6.0.0"
     zod: ^3.25.76 || ^4.1.8
@@ -3604,7 +3604,7 @@ __metadata:
     "@ai-sdk/openai": "npm:4.0.104"
     "@ai-sdk/react": "npm:4.0.159"
     "@ai-sdk/xai": "npm:5.0.32"
-    "@lightninglabs/l402-ai": "npm:^0.2.0"
+    "@lightninglabs/l402-ai": "npm:^0.2.1"
     "@tailwindcss/postcss": "npm:^4.3.3"
     "@tailwindcss/typography": "npm:^0.5.20"
     "@types/node": "npm:^26.6.5"

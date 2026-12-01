@@ -477,9 +477,9 @@ __metadata:
   linkType: soft
 
 "l402-wasm@file:../../pkg::locator=l402-wasm-tests%40workspace%3A.":
-  version: 0.2.0
-  resolution: "l402-wasm@file:../../pkg#../../pkg::hash=b231ac&locator=l402-wasm-tests%40workspace%3A."
-  checksum: 10c0/e9e1ce90611ba63a4c7176ecc503627315eb187c5c3e839098f59c1716563e1f1c0d6adcc003808337f1868e9d000203cff36761b8aaf3b8af0ffd04cd3c85b8
+  version: 0.2.1
+  resolution: "l402-wasm@file:../../pkg#../../pkg::hash=d3bb19&locator=l402-wasm-tests%40workspace%3A."
+  checksum: 10c0/b4d729211d5a36cfc634b557c62d49cc7b1fa8ab204418ac851fdc7ecc78b507edd164beba02107162204a51408f6491eff0e843f3337b4f9b5ae76d73efee7c
   languageName: node
   linkType: hard
 

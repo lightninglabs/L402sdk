@@ -232,7 +232,7 @@ __metadata:
   version: 0.0.0-use.local
   resolution: "@lightninglabs/l402-ai@workspace:."
   dependencies:
-    "@lightninglabs/l402": "npm:^0.2.0"
+    "@lightninglabs/l402": "npm:^0.2.1"
     "@types/node": "npm:^26.6.5"
     ai: "npm:^7.0.155"
     eslint: "npm:^10.13.0"
