@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1] — 2026-12-01
+
+### Security
+
+- **Go FFI (`bindings/l402-go`, `crates/l402-ffi`):** Stop freeing the borrowed thread-local error pointer returned by `l402_last_error_message()` in `lastError()`, lock the OS thread across FFI call and error-retrieval pairs with `runtime.LockOSThread()`, synchronize `MockServer`/`Client` handles against concurrent `Close()` and GC finalizer races, and guard null endpoint path pointers in `l402_mock_server_new()`.
+- **Core client (`crates/l402-core`, `crates/l402-proto`):** Bind `L402Client::payments` cache entries to their originating `Url::origin()` (failing closed for opaque origins) and reject cross-origin invoice replay with `InvalidChallenge` instead of disclosing cached preimages or overwriting another origin's audit receipt. Reject whitespace inside challenge invoices.
+- **SwissKnife backend (`crates/l402-swissknife`):** Disable HTTP redirects (`reqwest::redirect::Policy::none()`) on native clients so the custom `Api-Key` header is never forwarded across redirects, validate header characters fallibly instead of panicking, and mark the header value sensitive.
+
+### Changed
+
+- Updated `rusqlite` to `0.43.0`, refreshed JavaScript/demo security resolutions (`next` `16.4.6`, `cross-spawn` `7.1.2`, `minimatch` `11.0.10`, `vitest` `5.1.2`, `shiki` `4.6.0`), bumped CI and regtest infrastructure (`actions/setup-go` `7.1.0`, `lnd` `v0.21.8-beta`, `lightningd` `v26.06.10`, `node:26-alpine`), and bounded `402index.io` fetches in `demos/l402-explorer` with a 10-second timeout.
+- The AI SDK and LangChain packages require `0.2.1` of the corresponding base SDK.
+
 ## [0.2.0] — 2026-10-29
 
 ### Changed
@@ -44,6 +57,7 @@ Initial development release. Not yet published to crates.io or npm.
 - Comprehensive design documents for each feature (`docs/design/001` through `006`).
 - Dual license: MIT OR Apache-2.0.
 
-[Unreleased]: https://github.com/lightninglabs/L402sdk/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/lightninglabs/L402sdk/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/lightninglabs/L402sdk/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/lightninglabs/L402sdk/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/lightninglabs/L402sdk/releases/tag/v0.1.0

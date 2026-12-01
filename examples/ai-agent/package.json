@@ -10,8 +10,8 @@
   },
   "dependencies": {
     "@ai-sdk/openai": "^4.0.104",
-    "@lightninglabs/l402": "^0.2.0",
-    "@lightninglabs/l402-ai": "^0.2.0",
+    "@lightninglabs/l402": "^0.2.1",
+    "@lightninglabs/l402-ai": "^0.2.1",
     "ai": "^7.0.155",
     "zod": "^4.6.7"
   },
