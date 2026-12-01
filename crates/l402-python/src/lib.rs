@@ -1091,8 +1091,8 @@ fn map_client_error(err: &l402_proto::ClientError) -> PyErr {
 /// l402: L402 client SDK for AI agent frameworks.
 ///
 /// Pay for APIs with Lightning. Built in Rust, available in Python.
-#[pymodule]
-fn _l402(m: &Bound<'_, PyModule>) -> PyResult<()> {
+#[pymodule(name = "_l402")]
+fn l402_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyBudget>()?;
     m.add_class::<PyReceipt>()?;
     m.add_class::<PyPaymentResult>()?;

@@ -64,6 +64,9 @@
   },
   "resolutions": {
     "@humanfs/node": "0.16.8",
+    "cross-spawn": "7.1.2",
+    "minimatch@npm:^10.2.4": "11.0.10",
+    "minimatch@npm:^10.2.5": "11.0.10",
     "@lightninglabs/l402": "portal:../../crates/l402-wasm/pkg"
   }
 }
