@@ -30,6 +30,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"sync"
 	"unsafe"
 )
 
@@ -64,6 +65,7 @@ type Response struct {
 
 // MockServer is a mock L402 server for testing and development.
 type MockServer struct {
+	mu  sync.RWMutex
 	ptr *C.L402MockServer
 }
 
@@ -87,6 +89,9 @@ func NewMockServer(endpoints map[string]uint64) (*MockServer, error) {
 		})
 	}
 
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
 	ptr := C.l402_mock_server_new(
 		&cEndpoints[0],
 		C.uintptr_t(len(cEndpoints)),
@@ -108,32 +113,53 @@ func NewMockServer(endpoints map[string]uint64) (*MockServer, error) {
 
 // URL returns the base URL of the mock server.
 func (s *MockServer) URL() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
 	if s.ptr == nil {
 		return ""
 	}
-	return C.GoString(C.l402_mock_server_url(s.ptr))
+	url := C.GoString(C.l402_mock_server_url(s.ptr))
+	runtime.KeepAlive(s)
+	return url
 }
 
 // Close frees the mock server resources.
 func (s *MockServer) Close() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	if s.ptr != nil {
 		C.l402_mock_server_free(s.ptr)
 		s.ptr = nil
+		runtime.SetFinalizer(s, nil)
 	}
 }
 
 // Client is an L402 client that handles the full payment-gated HTTP flow.
 type Client struct {
+	mu  sync.RWMutex
 	ptr *C.L402Client
 }
 
 // NewMockClient creates a client connected to a mock server.
 func NewMockClient(server *MockServer, maxFeeSats uint64) (*Client, error) {
-	if server == nil || server.ptr == nil {
+	if server == nil {
 		return nil, errors.New("l402: server is nil")
 	}
 
+	server.mu.RLock()
+	defer server.mu.RUnlock()
+
+	if server.ptr == nil {
+		return nil, errors.New("l402: server is nil")
+	}
+
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
 	ptr := C.l402_client_new_mock(server.ptr, C.uint64_t(maxFeeSats))
+	runtime.KeepAlive(server)
 	if ptr == nil {
 		return nil, lastError("failed to create client")
 	}
@@ -145,6 +171,9 @@ func NewMockClient(server *MockServer, maxFeeSats uint64) (*Client, error) {
 
 // Get sends a GET request, automatically handling L402 payment challenges.
 func (c *Client) Get(url string) (*Response, error) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
 	if c.ptr == nil {
 		return nil, errors.New("l402: client is closed")
 	}
@@ -152,7 +181,11 @@ func (c *Client) Get(url string) (*Response, error) {
 	cURL := C.CString(url)
 	defer C.free(unsafe.Pointer(cURL))
 
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
 	resp := C.l402_client_get(c.ptr, cURL)
+	runtime.KeepAlive(c)
 	if resp == nil {
 		return nil, lastError("GET request failed")
 	}
@@ -163,6 +196,9 @@ func (c *Client) Get(url string) (*Response, error) {
 
 // Post sends a POST request with an optional body, handling L402 challenges.
 func (c *Client) Post(url, body string) (*Response, error) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
 	if c.ptr == nil {
 		return nil, errors.New("l402: client is closed")
 	}
@@ -176,7 +212,11 @@ func (c *Client) Post(url, body string) (*Response, error) {
 		defer C.free(unsafe.Pointer(cBody))
 	}
 
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
 	resp := C.l402_client_post(c.ptr, cURL, cBody)
+	runtime.KeepAlive(c)
 	if resp == nil {
 		return nil, lastError("POST request failed")
 	}
@@ -187,19 +227,31 @@ func (c *Client) Post(url, body string) (*Response, error) {
 
 // TotalSpent returns the total amount spent by the client in satoshis.
 func (c *Client) TotalSpent() uint64 {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
 	if c.ptr == nil {
 		return 0
 	}
-	return uint64(C.l402_client_total_spent(c.ptr))
+	spent := uint64(C.l402_client_total_spent(c.ptr))
+	runtime.KeepAlive(c)
+	return spent
 }
 
 // Receipts returns all payment receipts recorded by the client.
 func (c *Client) Receipts() ([]Receipt, error) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
 	if c.ptr == nil {
 		return nil, errors.New("l402: client is closed")
 	}
 
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
 	cJSON := C.l402_client_receipts_json(c.ptr)
+	runtime.KeepAlive(c)
 	if cJSON == nil {
 		return nil, lastError("failed to get receipts")
 	}
@@ -216,9 +268,13 @@ func (c *Client) Receipts() ([]Receipt, error) {
 
 // Close frees the client resources.
 func (c *Client) Close() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
 	if c.ptr != nil {
 		C.l402_client_free(c.ptr)
 		c.ptr = nil
+		runtime.SetFinalizer(c, nil)
 	}
 }
 
@@ -244,11 +300,14 @@ func extractResponse(resp *C.L402Response) *Response {
 	return r
 }
 
+// lastError retrieves the borrowed thread-local error message from Rust FFI.
+// Callers must hold runtime.LockOSThread across the failing FFI call and this
+// call so both execute on the same OS thread. The pointer returned by
+// l402_last_error_message is owned by Rust TLS and must never be freed.
 func lastError(fallback string) error {
 	msg := C.l402_last_error_message()
 	if msg != nil {
 		errStr := C.GoString(msg)
-		C.l402_string_free((*C.char)(unsafe.Pointer(msg)))
 		return fmt.Errorf("l402: %s", errStr)
 	}
 	return fmt.Errorf("l402: %s", fallback)

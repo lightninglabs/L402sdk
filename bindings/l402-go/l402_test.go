@@ -1,6 +1,10 @@
 package l402
 
 import (
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
 	"testing"
 )
 
@@ -253,5 +257,112 @@ func TestClosedClientError(t *testing.T) {
 	_, err = client.Get(server.URL() + "/api/data")
 	if err == nil {
 		t.Fatal("expected error for closed client")
+	}
+}
+
+func TestConsecutiveRustFFIErrors(t *testing.T) {
+	mockServer, err := NewMockServer(map[string]uint64{"/api/data": 10})
+	if err != nil {
+		t.Fatalf("NewMockServer failed: %v", err)
+	}
+	defer mockServer.Close()
+
+	client, err := NewMockClient(mockServer, 100)
+	if err != nil {
+		t.Fatalf("NewMockClient failed: %v", err)
+	}
+	defer client.Close()
+
+	// Untrusted HTTP server returning malformed 402 challenges that trigger
+	// consecutive Rust FFI errors through lastError().
+	badServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/malformed":
+			w.Header().Set("WWW-Authenticate", "L402 broken")
+			w.WriteHeader(http.StatusPaymentRequired)
+		case "/zero-amount":
+			w.Header().Set("WWW-Authenticate", `L402 macaroon="YWJj", invoice="lnbc1qtest"`)
+			w.WriteHeader(http.StatusPaymentRequired)
+		default:
+			w.WriteHeader(http.StatusPaymentRequired)
+		}
+	}))
+	defer badServer.Close()
+
+	// Trigger multiple consecutive Rust-side FFI errors on GET and POST.
+	// Before fixing lastError() ownership, this deterministically double-freed
+	// Rust's thread-local LAST_ERROR CString and crashed the process.
+	cases := []struct {
+		name      string
+		call      func() (*Response, error)
+		wantMatch string
+	}{
+		{
+			name:      "missing challenge header",
+			call:      func() (*Response, error) { return client.Get(badServer.URL + "/missing") },
+			wantMatch: "WWW-Authenticate",
+		},
+		{
+			name:      "malformed challenge header",
+			call:      func() (*Response, error) { return client.Get(badServer.URL + "/malformed") },
+			wantMatch: "invalid L402 challenge",
+		},
+		{
+			name:      "zero-amount invoice",
+			call:      func() (*Response, error) { return client.Post(badServer.URL+"/zero-amount", `{"a":1}`) },
+			wantMatch: "explicit invoice amount",
+		},
+		{
+			name:      "invalid URL",
+			call:      func() (*Response, error) { return client.Get("://bad-url") },
+			wantMatch: "HTTP error",
+		},
+	}
+
+	for round := 0; round < 5; round++ {
+		for _, tc := range cases {
+			resp, err := tc.call()
+			if err == nil {
+				t.Fatalf("round %d (%s): expected error, got response %+v", round, tc.name, resp)
+			}
+			if !strings.Contains(err.Error(), tc.wantMatch) {
+				t.Errorf("round %d (%s): expected error containing %q, got %q", round, tc.name, tc.wantMatch, err.Error())
+			}
+		}
+	}
+
+	// Verify concurrent goroutines hitting Rust FFI errors remain isolated and safe.
+	var wg sync.WaitGroup
+	errCh := make(chan error, 32)
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for j := 0; j < 4; j++ {
+				if id%2 == 0 {
+					if _, err := client.Get(badServer.URL + "/malformed"); err == nil || !strings.Contains(err.Error(), "invalid L402 challenge") {
+						errCh <- err
+					}
+				} else {
+					if _, err := client.Get(badServer.URL + "/zero-amount"); err == nil || !strings.Contains(err.Error(), "explicit invoice amount") {
+						errCh <- err
+					}
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errCh)
+	for unexpected := range errCh {
+		t.Errorf("concurrent FFI error mismatch: %v", unexpected)
+	}
+
+	// Client must still work cleanly after errors.
+	resp, err := client.Get(mockServer.URL() + "/api/data")
+	if err != nil {
+		t.Fatalf("Get after errors failed: %v", err)
+	}
+	if resp.Status != 200 || !resp.Paid {
+		t.Fatalf("unexpected response after errors: %+v", resp)
 	}
 }
