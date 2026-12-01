@@ -2,7 +2,7 @@
 use async_trait::async_trait;
 use l402_core::{L402Client, L402ClientConfig, budget::Budget, cache::InMemoryTokenStore};
 use l402_proto::{
-    ClientError, LnBackend, NodeInfo, PaymentResult, TokenStore, decode_bolt11_amount,
+    ClientError, L402Error, LnBackend, NodeInfo, PaymentResult, TokenStore, decode_bolt11_amount,
 };
 use std::sync::{
     Arc,
@@ -480,4 +480,141 @@ async fn malformed_settlement_amounts_cannot_reopen_budget() {
         ));
         assert_eq!(wallet.calls.load(Ordering::SeqCst), 1);
     }
+}
+
+async fn fixed_invoice_server(
+    invoice: &'static str,
+    paid_status: u16,
+    auth_seen: Arc<AtomicUsize>,
+) -> Server {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let auth_seen = auth_seen.clone();
+            tokio::spawn(async move {
+                let mut bytes = vec![0; 8192];
+                let count = socket.read(&mut bytes).await.unwrap();
+                let request = String::from_utf8_lossy(&bytes[..count]);
+                let paid = request.to_ascii_lowercase().contains("authorization:");
+                if paid {
+                    auth_seen.fetch_add(1, Ordering::SeqCst);
+                }
+                let (status, header) = if paid {
+                    (paid_status, String::new())
+                } else {
+                    (
+                        402,
+                        format!(
+                            "WWW-Authenticate: L402 macaroon=\"YWJj\", invoice=\"{invoice}\"\r\n"
+                        ),
+                    )
+                };
+                let response = format!(
+                    "HTTP/1.1 {status} Result\r\n{header}Content-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            });
+        }
+    });
+    Server { url, task }
+}
+
+#[tokio::test]
+async fn cross_origin_invoice_replay_does_not_leak_preimage_or_corrupt_receipt() {
+    let honest_auth = Arc::new(AtomicUsize::new(0));
+    let exact_replay_auth = Arc::new(AtomicUsize::new(0));
+    let mixed_case_auth = Arc::new(AtomicUsize::new(0));
+
+    let honest = fixed_invoice_server("lnbc1000n1shared", 200, honest_auth.clone()).await;
+    let exact_replay =
+        fixed_invoice_server("lnbc1000n1shared", 500, exact_replay_auth.clone()).await;
+    let mixed_case = fixed_invoice_server("lnbc1000n1SHARED", 500, mixed_case_auth.clone()).await;
+
+    let wallet = Wallet::new(0);
+    let client = client(wallet.clone(), Budget::unlimited());
+
+    // Settle the invoice legitimately on the honest origin.
+    let resp_honest = client.get(&honest.url).await.unwrap();
+    assert_eq!(resp_honest.status().as_u16(), 200);
+    assert!(resp_honest.paid());
+    assert_eq!(honest_auth.load(Ordering::SeqCst), 1);
+    assert_eq!(wallet.calls.load(Ordering::SeqCst), 1);
+
+    // Other origins replay the exact and mixed-case invoice across origins.
+    // Neither may receive the secret preimage, trigger a repayment, or mutate the receipt.
+    for (evil_url, auth_counter) in [
+        (&exact_replay.url, &exact_replay_auth),
+        (&mixed_case.url, &mixed_case_auth),
+    ] {
+        let err = client.get(evil_url).await;
+        assert!(
+            matches!(
+                err,
+                Err(ClientError::Protocol(L402Error::InvalidChallenge { .. }))
+            ),
+            "expected cross-origin invoice reuse to be rejected with InvalidChallenge"
+        );
+        assert_eq!(auth_counter.load(Ordering::SeqCst), 0);
+    }
+
+    assert_eq!(wallet.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(client.total_spent().await, 103);
+
+    let receipts = client.receipts().await;
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].endpoint, honest.url);
+    assert_eq!(receipts[0].response_status, 200);
+
+    // Same-origin reuse on another path still works without re-paying and keeps
+    // the original stored receipt's status intact.
+    let same_origin_other_path = format!("{}/other", honest.url);
+    let resp_same = client.get(&same_origin_other_path).await.unwrap();
+    assert_eq!(resp_same.status().as_u16(), 200);
+    assert!(!resp_same.paid());
+    assert!(resp_same.cached_token());
+    assert_eq!(wallet.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(client.receipts().await.len(), 1);
+    assert_eq!(client.receipts().await[0].endpoint, honest.url);
+    assert_eq!(client.receipts().await[0].response_status, 200);
+}
+
+#[tokio::test]
+async fn cross_origin_invoice_replay_while_pending_is_rejected() {
+    let honest_auth = Arc::new(AtomicUsize::new(0));
+    let attacker_auth = Arc::new(AtomicUsize::new(0));
+
+    let honest = fixed_invoice_server("lnbc1000n1inflight", 200, honest_auth.clone()).await;
+    let attacker = fixed_invoice_server("lnbc1000n1inflight", 500, attacker_auth.clone()).await;
+
+    let wallet = Wallet::new(3);
+    let client = client(wallet.clone(), Budget::unlimited());
+
+    let pending = tokio::spawn({
+        let client = client.clone();
+        let url = honest.url.clone();
+        async move { client.get(&url).await }
+    });
+    wallet.started.notified().await;
+
+    // While the honest origin's payment is in-flight, another origin presenting
+    // the same invoice must be rejected as an invalid cross-origin challenge.
+    let err = client.get(&attacker.url).await;
+    assert!(matches!(
+        err,
+        Err(ClientError::Protocol(L402Error::InvalidChallenge { .. }))
+    ));
+    assert_eq!(attacker_auth.load(Ordering::SeqCst), 0);
+    assert_eq!(wallet.calls.load(Ordering::SeqCst), 1);
+
+    // Let the honest origin's payment finish cleanly.
+    wallet.gate.add_permits(1);
+    let resp = pending.await.unwrap().unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    assert_eq!(honest_auth.load(Ordering::SeqCst), 1);
+    assert_eq!(client.receipts().await.len(), 1);
+    assert_eq!(client.receipts().await[0].endpoint, honest.url);
+    assert_eq!(client.receipts().await[0].response_status, 200);
+    assert_eq!(client.total_spent().await, 103);
 }

@@ -109,7 +109,12 @@ impl L402Challenge {
                 })?;
         }
 
-        // Validate invoice looks like a BOLT11 invoice
+        // Validate invoice looks like a BOLT11 invoice and contains no whitespace
+        if invoice.bytes().any(|b| b.is_ascii_whitespace()) {
+            return Err(L402Error::InvalidInvoice {
+                reason: "invoice must not contain whitespace".to_string(),
+            });
+        }
         if !invoice.starts_with("lnbc") && !invoice.starts_with("lntb") {
             return Err(L402Error::InvalidInvoice {
                 reason: format!(
@@ -240,6 +245,13 @@ mod tests {
     #[test]
     fn reject_invalid_invoice_prefix() {
         let header = r#"L402 macaroon="YWJjZGVm", invoice="invalid_invoice""#;
+        let err = L402Challenge::from_header(header).unwrap_err();
+        assert!(matches!(err, L402Error::InvalidInvoice { .. }));
+    }
+
+    #[test]
+    fn reject_invoice_with_whitespace() {
+        let header = r#"L402 macaroon="YWJjZGVm", invoice="lnbc100n1pj9nr7mpp5test ""#;
         let err = L402Challenge::from_header(header).unwrap_err();
         assert!(matches!(err, L402Error::InvalidInvoice { .. }));
     }
