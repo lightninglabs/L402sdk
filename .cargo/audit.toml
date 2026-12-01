@@ -1,0 +1,19 @@
+# cargo-audit configuration.
+#
+# heapless 0.8.0 appears in Cargo.lock solely through nostr -> faster-hex 0.10.1
+# under `[target.'cfg(not(feature = "alloc"))'.dependencies]`. Because nostr
+# enables `faster-hex/std` (which enables `alloc`), heapless is not compiled
+# into the workspace, and even in `no_std` faster-hex does not use the affected
+# collections. Remove these ignores once nostr upgrades to faster-hex >= 2.x.
+[advisories]
+ignore = [
+    "RUSTSEC-2026-0574",
+    "RUSTSEC-2026-0575",
+    "RUSTSEC-2026-0576",
+    "RUSTSEC-2026-0577",
+    "RUSTSEC-2026-0578",
+    "RUSTSEC-2026-0579",
+    "RUSTSEC-2026-0580",
+    "RUSTSEC-2026-0581",
+    "RUSTSEC-2026-0582",
+]
