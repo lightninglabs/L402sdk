@@ -2,6 +2,7 @@ import type { L402Service, CategoryOption } from './types';
 
 const INDEX_API = process.env.INDEX_API_URL || 'https://402index.io/api/v1';
 const PAGE_SIZE = 200; // API maximum per request
+const FETCH_TIMEOUT_MS = 10_000;
 
 /** Fetch all L402 services from 402index.io, paginating through the full set. */
 export async function fetchServices(
@@ -9,6 +10,7 @@ export async function fetchServices(
   query?: string,
 ): Promise<L402Service[]> {
   const all: L402Service[] = [];
+  const signal = AbortSignal.timeout(FETCH_TIMEOUT_MS);
   let offset = 0;
 
   while (true) {
@@ -20,7 +22,7 @@ export async function fetchServices(
     if (query) params.set('q', query);
 
     const url = `${INDEX_API}/services?${params}`;
-    const res = await fetch(url, { next: { revalidate: 300 } });
+    const res = await fetch(url, { next: { revalidate: 300 }, signal });
     if (!res.ok) throw new Error(`402index API error: ${res.status}`);
 
     const data = await res.json();
