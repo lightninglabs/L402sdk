@@ -184,6 +184,62 @@ impl<B: LnBackend + 'static, S: TokenStore + 'static> L402ClientBuilder<B, S> {
     }
 }
 
+/// Canonical origin of a payment request, matching `url::Origin` semantics.
+///
+/// Tuple origins (`scheme`, `host`, `port`) match iff their ASCII
+/// serializations are equal. Opaque origins never match (fail closed).
+#[derive(Debug, Clone)]
+enum PaymentOrigin {
+    Tuple(String),
+    Opaque,
+}
+
+impl PaymentOrigin {
+    fn from_url(url: &reqwest::Url) -> Self {
+        let origin = url.origin();
+        if origin.is_tuple() {
+            Self::Tuple(origin.ascii_serialization())
+        } else {
+            Self::Opaque
+        }
+    }
+
+    fn matches(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Tuple(a), Self::Tuple(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+/// Lifecycle state of an invoice payment tracked in [`L402Client::payments`].
+#[derive(Debug, Clone)]
+enum PaymentState {
+    /// In-flight, unknown, cancelled, or policy-violating. Never retry it.
+    Pending,
+    /// Confirmed settled payment and its index in `L402Client::receipts`.
+    Settled {
+        payment: PaymentResult,
+        receipt_index: usize,
+    },
+}
+
+/// Outcome of synchronously claiming an invoice in [`L402Client::payments`].
+enum InvoiceClaim {
+    Cached {
+        payment: PaymentResult,
+        receipt_index: usize,
+    },
+    Reserved(crate::budget::Reservation),
+}
+
+/// Invoice payment tracking entry bound to the originating URL origin.
+#[derive(Debug, Clone)]
+struct PaymentRecord {
+    origin: PaymentOrigin,
+    state: PaymentState,
+}
+
 /// L402 client that handles the full payment-gated HTTP flow.
 ///
 /// The client intercepts HTTP 402 responses, parses L402 challenges, pays
@@ -197,8 +253,8 @@ pub struct L402Client {
     config: L402ClientConfig,
     http_client: HttpClient,
     receipts: Arc<RwLock<Vec<Receipt>>>,
-    // None is in-flight/unknown, including a dropped payment future. Never retry it.
-    payments: RwLock<HashMap<String, Option<(PaymentResult, usize)>>>,
+    // Tracks pending/settled invoices bound to their originating URL origin.
+    payments: RwLock<HashMap<String, PaymentRecord>>,
     unpersisted_tokens: RwLock<HashMap<String, L402Token>>,
 }
 
@@ -300,11 +356,10 @@ impl L402Client {
         // Parse the L402 challenge from the 402 response
         let challenge = Self::extract_challenge(&response)?;
 
-        // Extract the domain for domain-specific budget checks
-        let domain = reqwest::Url::parse(url).ok().and_then(|u| {
-            u.host_str()
-                .map(|host| host.trim_end_matches('.').to_string())
-        });
+        // Parse the requested URL for origin binding and domain-specific budget checks.
+        let requested_url = reqwest::Url::parse(url).map_err(|e| ClientError::Http {
+            reason: e.to_string(),
+        })?;
 
         // Decode the invoice amount for budget enforcement.
         // Never authorize a payment whose amount cannot be checked.
@@ -318,7 +373,7 @@ impl L402Client {
             .pay_challenge(
                 &challenge.invoice,
                 invoice_amount_sats,
-                domain.as_deref(),
+                &requested_url,
                 url,
                 start,
             )
@@ -329,10 +384,19 @@ impl L402Client {
         let retry_response = self.send_with_auth(&method, url, body, &token).await?;
         let receipt = {
             let mut receipts = self.receipts.write().expect("RwLock poisoned");
-            let receipt = &mut receipts[receipt_index];
-            receipt.response_status = retry_response.status().as_u16();
-            receipt.latency_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-            receipt.clone()
+            let stored = &mut receipts[receipt_index];
+            let status = retry_response.status().as_u16();
+            let latency_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+            if stored.endpoint == url || stored.response_status == 0 {
+                stored.response_status = status;
+                stored.latency_ms = latency_ms;
+                stored.clone()
+            } else {
+                let mut reused = stored.clone();
+                reused.response_status = status;
+                reused.latency_ms = latency_ms;
+                reused
+            }
         };
         if retry_response.status() == StatusCode::PAYMENT_REQUIRED {
             self.unpersisted_tokens
@@ -372,95 +436,133 @@ impl L402Client {
         Ok(())
     }
 
+    fn claim_invoice(
+        &self,
+        invoice_key: &str,
+        invoice_amount_sats: u64,
+        origin: &PaymentOrigin,
+        domain: Option<&str>,
+    ) -> Result<InvoiceClaim, ClientError> {
+        let mut payments = self.payments.write().expect("RwLock poisoned");
+        if let Some(record) = payments.get(invoice_key) {
+            if !record.origin.matches(origin) {
+                return Err(ClientError::Protocol(
+                    l402_proto::L402Error::InvalidChallenge {
+                        reason: "challenge reuses an invoice from another origin".to_string(),
+                    },
+                ));
+            }
+            return match &record.state {
+                PaymentState::Pending => Err(ClientError::PaymentUncertain),
+                PaymentState::Settled {
+                    payment,
+                    receipt_index,
+                } => Ok(InvoiceClaim::Cached {
+                    payment: payment.clone(),
+                    receipt_index: *receipt_index,
+                }),
+            };
+        }
+
+        if !self.ln_backend.supports_fee_limit() {
+            return Err(ClientError::FeeLimitUnsupported);
+        }
+        let reservation =
+            self.budget_tracker
+                .reserve(invoice_amount_sats, self.config.max_fee_sats, domain)?;
+        payments.insert(
+            invoice_key.to_string(),
+            PaymentRecord {
+                origin: origin.clone(),
+                state: PaymentState::Pending,
+            },
+        );
+        Ok(InvoiceClaim::Reserved(reservation))
+    }
+
     async fn pay_challenge(
         &self,
         invoice: &str,
         invoice_amount_sats: u64,
-        domain: Option<&str>,
+        requested_url: &reqwest::Url,
         url: &str,
         start: Instant,
     ) -> Result<(PaymentResult, usize, bool), ClientError> {
+        let origin = PaymentOrigin::from_url(requested_url);
+        let domain = requested_url
+            .host_str()
+            .map(|host| host.trim_end_matches('.'));
+
         // Reserve and claim the invoice synchronously. No lock is held across an await.
         // Invoice case is normalized because BOLT11 may be uppercase.
-        let invoice_key = invoice.to_ascii_lowercase();
-        let (known, reservation) = {
-            let mut payments = self.payments.write().expect("RwLock poisoned");
-            if let Some(previous) = payments.get(&invoice_key) {
-                let known = previous.clone().ok_or(ClientError::PaymentUncertain)?;
-                (Some(known), None)
-            } else {
-                if !self.ln_backend.supports_fee_limit() {
-                    return Err(ClientError::FeeLimitUnsupported);
+        let invoice_key = invoice.trim().to_ascii_lowercase();
+        let reservation =
+            match self.claim_invoice(&invoice_key, invoice_amount_sats, &origin, domain)? {
+                InvoiceClaim::Cached {
+                    payment,
+                    receipt_index,
+                } => return Ok((payment, receipt_index, false)),
+                InvoiceClaim::Reserved(reservation) => reservation,
+            };
+
+        let max_fee_sats = reservation.max_fee_sats;
+        let payment = match self.ln_backend.pay_invoice(invoice, max_fee_sats).await {
+            Ok(payment) => payment,
+            Err(error) => {
+                if matches!(
+                    error,
+                    ClientError::PaymentRejected { .. } | ClientError::FeeLimitUnsupported
+                ) {
+                    self.budget_tracker.release(reservation);
+                    self.payments
+                        .write()
+                        .expect("RwLock poisoned")
+                        .remove(&invoice_key);
                 }
-                let reservation = self.budget_tracker.reserve(
-                    invoice_amount_sats,
-                    self.config.max_fee_sats,
-                    domain,
-                )?;
-                payments.insert(invoice_key.clone(), None);
-                (None, Some(reservation))
+                // Transport errors, ambiguous failures and cancellation keep the reservation.
+                return Err(error);
             }
         };
-
-        let newly_paid = known.is_none();
-        let settled = if let Some(known) = known {
-            known
-        } else {
-            let reservation = reservation.expect("new payment has reservation");
-            let max_fee_sats = reservation.max_fee_sats;
-            let payment = match self.ln_backend.pay_invoice(invoice, max_fee_sats).await {
-                Ok(payment) => payment,
-                Err(error) => {
-                    if matches!(
-                        error,
-                        ClientError::PaymentRejected { .. } | ClientError::FeeLimitUnsupported
-                    ) {
-                        self.budget_tracker.release(reservation);
-                        self.payments
-                            .write()
-                            .expect("RwLock poisoned")
-                            .remove(&invoice_key);
-                    }
-                    // Transport errors, ambiguous failures and cancellation keep the reservation.
-                    return Err(error);
-                }
-            };
-            let receipt = Receipt::new(
-                url.to_string(),
-                payment.amount_sats,
-                payment.fee_sats,
-                payment.payment_hash.clone(),
-                payment.preimage.clone(),
-                0,
-                u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
-            );
-            let receipt_index = {
-                let mut receipts = self.receipts.write().expect("RwLock poisoned");
-                let index = receipts.len();
-                receipts.push(receipt);
-                index
-            };
-            let total = payment.amount_sats.checked_add(payment.fee_sats);
-            let violation = payment.amount_sats != invoice_amount_sats
-                || payment.fee_sats > max_fee_sats
-                || total.is_none();
-            let settlement = self.budget_tracker.settle_payment(
-                reservation,
-                total.unwrap_or(u64::MAX),
-                violation,
-            );
-            if violation {
-                return Err(ClientError::Backend { reason: "settled payment violated the authorized amount or fee cap; receipt retained and further payments disabled".to_string() });
-            }
-            settlement?;
-            self.payments
-                .write()
-                .expect("RwLock poisoned")
-                .insert(invoice_key, Some((payment.clone(), receipt_index)));
-            (payment, receipt_index)
+        let receipt = Receipt::new(
+            url.to_string(),
+            payment.amount_sats,
+            payment.fee_sats,
+            payment.payment_hash.clone(),
+            payment.preimage.clone(),
+            0,
+            u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
+        );
+        let receipt_index = {
+            let mut receipts = self.receipts.write().expect("RwLock poisoned");
+            let index = receipts.len();
+            receipts.push(receipt);
+            index
         };
+        let total = payment.amount_sats.checked_add(payment.fee_sats);
+        let violation = payment.amount_sats != invoice_amount_sats
+            || payment.fee_sats > max_fee_sats
+            || total.is_none();
+        let settlement =
+            self.budget_tracker
+                .settle_payment(reservation, total.unwrap_or(u64::MAX), violation);
+        if violation {
+            return Err(ClientError::Backend {
+                reason: "settled payment violated the authorized amount or fee cap; receipt retained and further payments disabled".to_string(),
+            });
+        }
+        settlement?;
+        self.payments.write().expect("RwLock poisoned").insert(
+            invoice_key,
+            PaymentRecord {
+                origin,
+                state: PaymentState::Settled {
+                    payment: payment.clone(),
+                    receipt_index,
+                },
+            },
+        );
 
-        Ok((settled.0, settled.1, newly_paid))
+        Ok((payment, receipt_index, true))
     }
 
     /// Send an HTTP request without authentication.
