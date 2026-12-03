@@ -128,7 +128,7 @@ services:
   # Connected to CLN via clnrest as the Lightning provider.
   # Provides REST API for l402-swissknife backend tests.
   swissknife:
-    image: bitcoinnumeraire/swissknife-server:0.3.0@sha256:10336286f4ec5dd132ead913e4301d096a710aedc38514b1b6a675c2b03b3893
+    image: bitcoinnumeraire/swissknife-server:0.3.5@sha256:f04fc83049174f16c66b17a9a145249befacaea6a332eb989191468224f21575
     restart: unless-stopped
     depends_on:
       cln:
