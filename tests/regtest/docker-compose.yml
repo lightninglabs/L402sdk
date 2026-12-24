@@ -65,7 +65,7 @@ services:
 
   # CLN: PAYER node. For l402-cln backend tests.
   cln:
-    image: elementsproject/lightningd:v26.06.10@sha256:59f10c4c7429bb80791481c906859f6de1aa58ef224758aa25d50b7d47fc0c04
+    image: elementsproject/lightningd:v26.12.1@sha256:d4409470922987d01756c1202a3a18e8632c62246bfa07e01df4fc15401777e1
     restart: unless-stopped
     environment:
       LIGHTNINGD_NETWORK: regtest
